@@ -1,7 +1,6 @@
 import { useState, useRef, useCallback } from "react";
 import { createWorker } from "tesseract.js";
 
-// ─── PALETTE & FONTS ─────────────────────────────────────────────────────────
 const G = {
   bg: "#0D0F14", surface: "#161923", card: "#1E2433", border: "#2A3247",
   accent: "#4FFFB0", accentDim: "#1a4d3a", accentText: "#00cc88",
@@ -30,7 +29,6 @@ const css = `
   .spinner { width: 20px; height: 20px; border: 2px solid ${G.border}; border-top-color: ${G.accent}; border-radius: 50%; animation: spin .7s linear infinite; }
 `;
 
-// ─── UTILITIES ────────────────────────────────────────────────────────────────
 function formatAmount(str) {
   const n = parseFloat(str);
   if (isNaN(n)) return str;
@@ -59,85 +57,142 @@ function statusLabel(days) {
 function genId() { return Math.random().toString(36).slice(2, 10); }
 function todayStr() { return new Date().toISOString().slice(0, 10); }
 
+// ─── IMAGE PREPROCESSING ──────────────────────────────────────────────────────
+function preprocessImage(src) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = img.width * 2;
+      canvas.height = img.height * 2;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const data = imageData.data;
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = 0.299 * data[i] + 0.587 * data[i+1] + 0.114 * data[i+2];
+        const val = lum < 145 ? 0 : 255;
+        data[i] = data[i+1] = data[i+2] = val;
+      }
+      ctx.putImageData(imageData, 0, 0);
+      resolve(canvas.toDataURL("image/png"));
+    };
+    img.src = src;
+  });
+}
+
 // ─── OCR PARSER ───────────────────────────────────────────────────────────────
 function parseChequeText(rawText) {
   const text = rawText.toUpperCase();
-
   const result = {};
 
-  // Montant : cherche patterns DH / MAD / € avec chiffres
+  // Montant
   const amountPatterns = [
-    /(?:DH|MAD|€|EUR)\s*#?\s*([\d\s.,]+)/i,
-    /#\s*([\d\s.,]+)\s*[,.]?\s*([\d]{0,2})\s*#/,
-    /\b(\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d{2})?)\s*(?:DH|MAD|€|EUR|DIRHAMS?)/i,
+    /#\s*([\d\s.,]+?)\s*#/g,
+    /DH\s+#?\s*([\d\s.,]+)/i,
+    /\b([\d]{1,3}(?:[.\s][\d]{3})*(?:[.,][\d]{2})?)\s*(?:DH|MAD)/i,
+    /\b([\d]{3,}[.,][\d]{2})\b/,
   ];
   for (const pat of amountPatterns) {
     const m = rawText.match(pat);
     if (m) {
-      const raw = (m[1] || "").replace(/\s/g, "").replace(",", ".");
+      let raw = (m[1] || m[0]).trim();
+      raw = raw.replace(/\s/g, "").replace(/\.(?=\d{3})/g, "").replace(",", ".");
       const n = parseFloat(raw);
-      if (!isNaN(n) && n > 0) { result.montant = n.toFixed(2); break; }
+      if (!isNaN(n) && n > 10 && n < 10000000) { result.montant = n.toFixed(2); break; }
     }
   }
 
   // Montant en lettres
-  const lettresMatch = rawText.match(/(?:PAYEZ[^\n]*\n?)([A-ZÀ-Ÿa-zà-ÿ\s]+(?:DIRHAMS?|EUROS?|CENTIMES?)[\w\s]*)/i);
-  if (lettresMatch) result.montant_lettres = lettresMatch[1].trim().slice(0, 120);
-
-  // Banque
-  const banques = ["ATTIJARIWAFA", "CIH", "BMCE", "BANK OF AFRICA", "BMCI", "SOCIÉTÉ GÉNÉRALE", "SOCIETE GENERALE",
-    "BNP", "CRÉDIT AGRICOLE", "CREDIT AGRICOLE", "CDG", "AL BARID", "CRÉDIT DU MAROC", "CREDIT DU MAROC",
-    "CAISSE D'ÉPARGNE", "LCL", "BANQUE POPULAIRE"];
-  for (const b of banques) {
-    if (text.includes(b.toUpperCase())) { result.banque = b; break; }
+  const lettresPatterns = [
+    /(?:PAYEZ\s+CONTRE\s+CE\s+CH[EÈ]QUE\s*:?\s*)([^\n#]{10,100})/i,
+    /#\s*([A-ZÀ-Ÿa-zà-ÿ][^\n#]{10,100}(?:Dhs?|Dirhams?|Euros?))[^#]*#/i,
+    /([A-ZÀ-Ÿa-zà-ÿ][a-zà-ÿA-ZÀ-Ÿ\s]+(?:Dhs?|Dirhams?|Euros?))/i,
+  ];
+  for (const pat of lettresPatterns) {
+    const m = rawText.match(pat);
+    if (m && m[1]) { result.montant_lettres = m[1].replace(/#/g,"").trim().slice(0,120); break; }
   }
 
-  // Date : cherche formats DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY
-  const datePatterns = [
-    /(\d{1,2})[/\-.)](\d{1,2})[/\-.](\d{4})/g,
-    /(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})/g,
+  // Banque
+  const banques = [
+    ["SOCIETE GENERALE","Société Générale Maroc"],["SOCIÉTÉ GÉNÉRALE","Société Générale Maroc"],
+    ["ATTIJARIWAFA","Attijariwafa Bank"],["CIH BANK","CIH Bank"],["CIH","CIH Bank"],
+    ["BMCE","BMCE Bank of Africa"],["BANK OF AFRICA","BMCE Bank of Africa"],
+    ["BMCI","BMCI"],["BANQUE POPULAIRE","Banque Populaire"],
+    ["CREDIT AGRICOLE","Crédit Agricole du Maroc"],["CRÉDIT AGRICOLE","Crédit Agricole du Maroc"],
+    ["AL BARID","Al Barid Bank"],["CREDIT DU MAROC","Crédit du Maroc"],
+    ["CFG","CFG Bank"],["BNP","BNP Paribas"],
+  ];
+  for (const [k, v] of banques) {
+    if (text.includes(k)) { result.banque = v; break; }
+  }
+
+  // Dates
+  const dateRe = [
+    /(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/g,
+    /(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/g,
   ];
   const dates = [];
-  for (const pat of datePatterns) {
+  for (const pat of dateRe) {
     let m;
     while ((m = pat.exec(rawText)) !== null) {
       let y, mo, d;
-      if (m[3] && m[3].length === 4) { d = parseInt(m[1]); mo = parseInt(m[2]); y = parseInt(m[3]); }
-      else { y = parseInt(m[1]); mo = parseInt(m[2]); d = parseInt(m[3]); }
-      if (y >= 2000 && y <= 2040 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
-        dates.push(`${y}-${String(mo).padStart(2,"0")}-${String(d).padStart(2,"0")}`);
+      if (m[3] && m[3].length === 4) { d=parseInt(m[1]); mo=parseInt(m[2]); y=parseInt(m[3]); }
+      else { y=parseInt(m[1]); mo=parseInt(m[2]); d=parseInt(m[3]); }
+      if (y>=2000 && y<=2040 && mo>=1 && mo<=12 && d>=1 && d<=31) {
+        const iso = `${y}-${String(mo).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+        if (!dates.includes(iso)) dates.push(iso);
       }
     }
+    pat.lastIndex = 0;
   }
   if (dates.length > 0) {
+    dates.sort();
     result.date_emission = dates[0];
-    if (dates.length > 1) result.echeance = dates[dates.length - 1];
+    if (dates.length > 1) result.echeance = dates[dates.length-1];
   }
 
-  // Bénéficiaire : après "A L'ORDRE DE" ou "ORDER OF"
-  const benefMatch = rawText.match(/(?:A L['']ORDRE DE|À L['']ORDRE DE|ORDER OF|PAYEZ À)[:\s]+([^\n#]{3,50})/i);
-  if (benefMatch) result.beneficiaire = benefMatch[1].replace(/#/g, "").trim();
+  // Bénéficiaire
+  const benefM = rawText.match(/(?:A\s+L['']ORDRE\s+DE|À\s+L['']ORDRE\s+DE)[:\s#]+([^#\n]{3,50})/i);
+  if (benefM && benefM[1].trim().length > 2) result.beneficiaire = benefM[1].replace(/#/g,"").trim();
 
-  // Émetteur / Payable à
-  const payableMatch = rawText.match(/(?:PAYABLE[^\n]*\n)([\w\s.'-]{5,50})/i);
-  if (payableMatch) result.emetteur = payableMatch[1].trim();
+  // Émetteur (adresse Payable à)
+  const payM = rawText.match(/PAYABLE\s+[AÀ]\s*\n([^\n]{5,50})/i);
+  if (payM) result.emetteur = payM[1].trim();
+  else {
+    const rocheM = rawText.match(/(G\.?\s*ROCHES?\s+NOIRES?[^\n]*)/i);
+    if (rocheM) result.emetteur = rocheM[1].trim();
+  }
 
-  // IBAN / RIB
-  const ibanMatch = rawText.match(/[A-Z]{2}\d{2}[\s\d]{10,30}/);
-  if (ibanMatch) result.iban = ibanMatch[0].replace(/\s/g, "");
+  // Ville
+  const villeM = rawText.match(/(?:EMIS?\s*[AÀ]|FAIT\s*[AÀ])\s+([A-ZÀ-Ÿa-zà-ÿ][a-zà-ÿA-ZÀ-Ÿ\s-]{2,25})/i);
+  if (villeM) result.ville = villeM[1].trim();
+  else {
+    const villes = ["CASABLANCA","RABAT","FES","MARRAKECH","TANGER","AGADIR","MEKNES","OUJDA"];
+    for (const v of villes) { if (text.includes(v)) { result.ville = v.charAt(0)+v.slice(1).toLowerCase(); break; } }
+  }
 
-  // Numéro chèque
-  const chequeNumMatch = rawText.match(/(?:N[°º]?|CHEQUE\s+SERIE\s+\w+\s+N[°º]?)\s*:?\s*(\d{5,12})/i);
-  if (chequeNumMatch) result.numero_cheque = chequeNumMatch[1];
+  // Téléphone
+  const telM = rawText.match(/(?:Tel|Tél|TEL)[:\s]*([\d\s.+-]{8,15})/i);
+  if (telM) result.telephone = telM[1].trim();
 
-  // Signature : cherche le mot SIGNATURE dans le texte
+  // N° chèque
+  const serieM = rawText.match(/(?:SERIE|S[EÉ]RIE)\s+(\w+)\s+N[°o]?\s*(\w+)/i);
+  if (serieM) result.numero_cheque = `${serieM[1]}-${serieM[2]}`;
+  else {
+    const numM = rawText.match(/N[°o]?\s*[:\s]*([\d]{4,12})/i);
+    if (numM) result.numero_cheque = numM[1];
+  }
+
+  // IBAN
+  const ibanM = rawText.match(/[A-Z]{2}\d{2}[\s\d]{10,30}/);
+  if (ibanM) result.iban = ibanM[0].replace(/\s/g,"");
+
+  // Signature
   result.signature_presente = /SIGNATURE|SIGN\b/i.test(rawText);
 
-  // Ville d'émission
-  const villeMatch = rawText.match(/(?:EMIS?\s+[AÀ]|FAIT\s+[AÀ]|À)\s+([A-ZÀ-Ÿ][a-zà-ÿA-ZÀ-Ÿ\s-]{2,20})/i);
-  if (villeMatch) result.ville = villeMatch[1].trim();
-
-  result.raw_text = rawText.slice(0, 500);
+  result.raw_text = rawText.slice(0, 800);
   return result;
 }
 
@@ -159,13 +214,13 @@ function fireNotification(cheque) {
   if (!("Notification" in window) || Notification.permission !== "granted") return;
   const days = daysUntil(cheque.echeance);
   if (days !== null && days >= 0 && days <= 3) {
-    new Notification(`🏦 Chèque à présenter`, {
+    new Notification("🏦 Chèque à présenter", {
       body: `${cheque.montant ? formatAmount(cheque.montant) : "?"} de ${cheque.emetteur || "?"} — ${statusLabel(days)}`,
     });
   }
 }
 
-// ─── UI COMPONENTS ────────────────────────────────────────────────────────────
+// ─── UI ───────────────────────────────────────────────────────────────────────
 function Tag({ color, bg, children }) {
   return <span style={{ display:"inline-flex", alignItems:"center", gap:4, padding:"2px 10px", borderRadius:100, background:bg, color, fontSize:11, fontWeight:600, letterSpacing:".04em", fontFamily:"'DM Mono',monospace" }}>{children}</span>;
 }
@@ -174,7 +229,8 @@ function Btn({ onClick, variant="primary", children, disabled, small, icon }) {
   const styles = { primary:{bg:G.accent,color:G.bg,hov:"#6dffc5"}, secondary:{bg:G.card,color:G.text,hov:G.border}, ghost:{bg:"transparent",color:G.textMuted,hov:G.card}, danger:{bg:G.dangerDim,color:G.danger,hov:"#5a1230"}, warn:{bg:G.warnDim,color:G.warn,hov:"#5a3a1a"} };
   const s = styles[variant];
   return (
-    <button onClick={onClick} disabled={disabled} style={{ display:"inline-flex", alignItems:"center", gap:6, padding:small?"6px 14px":"10px 20px", borderRadius:10, border:"none", background:s.bg, color:s.color, fontSize:small?12:14, fontWeight:600, cursor:disabled?"not-allowed":"pointer", opacity:disabled?.5:1, transition:"all .15s", fontFamily:"'Syne',sans-serif", letterSpacing:".02em", whiteSpace:"nowrap" }}
+    <button onClick={onClick} disabled={disabled}
+      style={{ display:"inline-flex", alignItems:"center", gap:6, padding:small?"6px 14px":"10px 20px", borderRadius:10, border:"none", background:s.bg, color:s.color, fontSize:small?12:14, fontWeight:600, cursor:disabled?"not-allowed":"pointer", opacity:disabled?.5:1, transition:"all .15s", fontFamily:"'Syne',sans-serif", letterSpacing:".02em", whiteSpace:"nowrap" }}
       onMouseEnter={e=>!disabled&&(e.currentTarget.style.background=s.hov)}
       onMouseLeave={e=>!disabled&&(e.currentTarget.style.background=s.bg)}
     >{icon&&<span style={{fontSize:small?13:15}}>{icon}</span>}{children}</button>
@@ -198,10 +254,12 @@ function Field({ label, value, onChange, type="text", mono, placeholder, readOnl
 function ScanView({ onAdd }) {
   const [stage, setStage] = useState("idle");
   const [preview, setPreview] = useState(null);
+  const [processedPreview, setProcessedPreview] = useState(null);
   const [progress, setProgress] = useState(0);
   const [progressMsg, setProgressMsg] = useState("");
   const [result, setResult] = useState({});
   const [error, setError] = useState(null);
+  const [showProcessed, setShowProcessed] = useState(false);
   const fileRef = useRef();
 
   const handleFile = (file) => {
@@ -216,6 +274,12 @@ function ScanView({ onAdd }) {
     setError(null);
     setProgress(0);
     try {
+      // Prétraitement image
+      setProgressMsg("Prétraitement de l'image…");
+      const processed = await preprocessImage(preview);
+      setProcessedPreview(processed);
+
+      // OCR
       const worker = await createWorker("fra+eng", 1, {
         logger: m => {
           if (m.status === "recognizing text") {
@@ -226,7 +290,7 @@ function ScanView({ onAdd }) {
           }
         },
       });
-      const { data: { text } } = await worker.recognize(preview);
+      const { data: { text } } = await worker.recognize(processed);
       await worker.terminate();
       const parsed = parseChequeText(text);
       setResult(parsed);
@@ -237,11 +301,7 @@ function ScanView({ onAdd }) {
     }
   };
 
-  const doSave = () => {
-    onAdd({ id:genId(), createdAt:todayStr(), imagePreview:preview, ...result });
-    setStage("idle"); setPreview(null); setResult({});
-  };
-
+  const doSave = () => { onAdd({ id:genId(), createdAt:todayStr(), imagePreview:preview, ...result }); setStage("idle"); setPreview(null); setResult({}); };
   const openManual = () => { setResult({}); setStage("manual"); };
   const saveManual = () => { onAdd({ id:genId(), createdAt:todayStr(), ...result }); setStage("idle"); setResult({}); };
 
@@ -249,7 +309,7 @@ function ScanView({ onAdd }) {
     <div className="fade-in" style={{ maxWidth:640, margin:"0 auto", paddingBottom:40 }}>
       <div style={{ marginBottom:28 }}>
         <h1 className="syne" style={{ fontSize:28, fontWeight:800, letterSpacing:"-.02em", marginBottom:6 }}>Nouveau chèque</h1>
-        <p style={{ color:G.textMuted, fontSize:14 }}>Scannez ou photographiez votre chèque — analyse OCR locale, sans internet.</p>
+        <p style={{ color:G.textMuted, fontSize:14 }}>OCR local — aucune donnée envoyée sur internet.</p>
       </div>
 
       {stage !== "manual" && (
@@ -260,17 +320,17 @@ function ScanView({ onAdd }) {
             onDrop={e=>{e.preventDefault();handleFile(e.dataTransfer.files[0]);}}
             style={{ position:"relative", overflow:"hidden", border:`2px dashed ${preview?G.accentText:G.border}`, borderRadius:16, minHeight:200, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", cursor:"pointer", background:preview?"transparent":G.surface, transition:"all .2s", marginBottom:16 }}
           >
-            {stage==="scanning" && <div className="scanning-line"/>}
+            {stage==="scanning"&&<div className="scanning-line"/>}
             {preview
-              ? <img src={preview} alt="chèque" style={{ width:"100%", borderRadius:14, display:"block", opacity:stage==="scanning"?.6:1 }}/>
+              ? <img src={showProcessed && processedPreview ? processedPreview : preview} alt="chèque" style={{ width:"100%", borderRadius:14, display:"block", opacity:stage==="scanning"?.6:1 }}/>
               : <div style={{ textAlign:"center", padding:32 }}>
                   <div style={{ fontSize:48, marginBottom:12 }}>📄</div>
                   <p className="syne" style={{ fontSize:15, fontWeight:600, marginBottom:4 }}>Glissez une image ici</p>
                   <p style={{ color:G.textMuted, fontSize:13 }}>ou cliquez pour choisir (JPG, PNG)</p>
                 </div>
             }
-            {stage==="scanning" && (
-              <div style={{ position:"absolute", inset:0, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", background:"rgba(13,15,20,.8)", gap:14 }}>
+            {stage==="scanning"&&(
+              <div style={{ position:"absolute", inset:0, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", background:"rgba(13,15,20,.85)", gap:14 }}>
                 <div className="spinner"/>
                 <div style={{ textAlign:"center" }}>
                   <div className="mono" style={{ color:G.accent, fontSize:13, animation:"pulse 1s infinite" }}>ANALYSE EN COURS…</div>
@@ -284,27 +344,33 @@ function ScanView({ onAdd }) {
             )}
           </div>
           <input ref={fileRef} type="file" accept="image/*" style={{ display:"none" }} onChange={e=>handleFile(e.target.files[0])}/>
-          {error && <p style={{ color:G.danger, fontSize:13, marginBottom:12 }}>⚠ {error}</p>}
+
+          {processedPreview && stage==="result" && (
+            <div style={{ marginBottom:12 }}>
+              <button onClick={()=>setShowProcessed(s=>!s)} style={{ background:"none", border:"none", color:G.textMuted, fontSize:12, cursor:"pointer", textDecoration:"underline" }}>
+                {showProcessed ? "Voir image originale" : "Voir image traitée (OCR)"}
+              </button>
+            </div>
+          )}
+
+          {error&&<p style={{ color:G.danger, fontSize:13, marginBottom:12 }}>⚠ {error}</p>}
           <div style={{ display:"flex", gap:10, flexWrap:"wrap" }}>
-            {preview && stage!=="scanning" && stage!=="result" && <Btn onClick={doScan} icon="✦">Analyser (OCR local)</Btn>}
+            {preview&&stage!=="scanning"&&stage!=="result"&&<Btn onClick={doScan} icon="✦">Analyser (OCR local)</Btn>}
             <Btn onClick={openManual} variant="secondary" icon="✎">Saisie manuelle</Btn>
           </div>
         </>
       )}
 
-      {stage==="result" && (
+      {stage==="result"&&(
         <div className="fade-in" style={{ marginTop:24 }}>
           <div style={{ background:G.surface, border:`1px solid ${G.border}`, borderRadius:16, padding:24, marginBottom:16 }}>
             <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:20 }}>
-              <h2 className="syne" style={{ fontSize:16, fontWeight:700 }}>Résultat OCR — Vérifiez et corrigez</h2>
+              <h2 className="syne" style={{ fontSize:16, fontWeight:700 }}>Résultat — Vérifiez et corrigez</h2>
               <Tag color={G.warn} bg={G.warnDim}>⚠ À vérifier</Tag>
             </div>
-
-            {/* Tip */}
             <div style={{ background:G.accentDim, borderRadius:10, padding:"10px 14px", marginBottom:18, fontSize:12, color:G.accentText }}>
               💡 L'OCR peut faire des erreurs — vérifiez chaque champ avant d'enregistrer, notamment les montants et les dates.
             </div>
-
             <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:14 }}>
               <Field label="Montant (DHS)" value={result.montant} onChange={v=>setResult(r=>({...r,montant:v}))} mono />
               <Field label="Montant en lettres" value={result.montant_lettres} onChange={v=>setResult(r=>({...r,montant_lettres:v}))} />
@@ -324,10 +390,9 @@ function ScanView({ onAdd }) {
                 </Btn>
               </div>
             </div>
-
-            {result.raw_text && (
+            {result.raw_text&&(
               <details style={{ marginTop:14 }}>
-                <summary style={{ cursor:"pointer", fontSize:12, color:G.textDim }}>Texte brut OCR (debug)</summary>
+                <summary style={{ cursor:"pointer", fontSize:12, color:G.textDim }}>▶ Texte brut OCR (debug)</summary>
                 <pre style={{ marginTop:8, padding:10, background:G.bg, borderRadius:8, fontSize:10, color:G.textDim, whiteSpace:"pre-wrap", wordBreak:"break-all" }}>{result.raw_text}</pre>
               </details>
             )}
@@ -339,7 +404,7 @@ function ScanView({ onAdd }) {
         </div>
       )}
 
-      {stage==="manual" && (
+      {stage==="manual"&&(
         <div className="fade-in">
           <div style={{ background:G.surface, border:`1px solid ${G.border}`, borderRadius:16, padding:24, marginBottom:16 }}>
             <h2 className="syne" style={{ fontSize:16, fontWeight:700, marginBottom:20 }}>Saisie manuelle</h2>
@@ -348,7 +413,7 @@ function ScanView({ onAdd }) {
               <Field label="Montant en lettres" value={result.montant_lettres} onChange={v=>setResult(r=>({...r,montant_lettres:v}))} placeholder="Deux mille sept cent cinquante" />
               <Field label="Émetteur" value={result.emetteur} onChange={v=>setResult(r=>({...r,emetteur:v}))} placeholder="Jean Dupont" />
               <Field label="Bénéficiaire" value={result.beneficiaire} onChange={v=>setResult(r=>({...r,beneficiaire:v}))} />
-              <Field label="Banque" value={result.banque} onChange={v=>setResult(r=>({...r,banque:v}))} placeholder="Société Générale" />
+              <Field label="Banque" value={result.banque} onChange={v=>setResult(r=>({...r,banque:v}))} placeholder="Société Générale Maroc" />
               <Field label="N° chèque" value={result.numero_cheque} onChange={v=>setResult(r=>({...r,numero_cheque:v}))} mono />
               <Field label="Date d'émission" value={result.date_emission} onChange={v=>setResult(r=>({...r,date_emission:v}))} type="date" />
               <Field label="Date d'échéance" value={result.echeance} onChange={v=>setResult(r=>({...r,echeance:v}))} type="date" />
@@ -371,7 +436,6 @@ function ChequeCard({ cheque, onEdit, onDelete, onArchive }) {
   const days = daysUntil(cheque.echeance);
   const col = statusColor(days);
   const [exp, setExp] = useState(false);
-
   return (
     <div className="fade-in" style={{ background:G.card, border:`1px solid ${cheque.archived?G.border:col+"44"}`, borderLeft:`3px solid ${cheque.archived?G.border:col}`, borderRadius:14, padding:"16px 20px", cursor:"pointer", transition:"all .15s", opacity:cheque.archived?.55:1 }} onClick={()=>setExp(e=>!e)}>
       <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:12 }}>
@@ -390,7 +454,6 @@ function ChequeCard({ cheque, onEdit, onDelete, onArchive }) {
           {cheque.echeance&&<div style={{ fontSize:11, color:G.textDim, marginTop:2 }}>{new Date(cheque.echeance).toLocaleDateString("fr-FR")}</div>}
         </div>
       </div>
-
       {exp&&(
         <div className="fade-in" onClick={e=>e.stopPropagation()}>
           <div style={{ height:1, background:G.border, margin:"14px 0" }}/>
@@ -467,7 +530,6 @@ function CalendarView({ cheques }) {
   const today = new Date();
   const monthNames=["Janvier","Février","Mars","Avril","Mai","Juin","Juillet","Août","Septembre","Octobre","Novembre","Décembre"];
   const dayNames=["Lun","Mar","Mer","Jeu","Ven","Sam","Dim"];
-
   return (
     <div className="fade-in" style={{ maxWidth:700, margin:"0 auto" }}>
       <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:24 }}>
@@ -490,12 +552,7 @@ function CalendarView({ cheques }) {
             <div key={i} style={{ minHeight:70, borderRadius:10, padding:"6px 8px", background:!valid?"transparent":isToday?G.accentDim:G.surface, border:`1px solid ${isToday?G.accent:valid?G.border:"transparent"}` }}>
               {valid&&<>
                 <div style={{ fontSize:12, color:isToday?G.accent:G.textMuted, fontWeight:isToday?700:400, marginBottom:4 }}>{dayNum}</div>
-                {byDay[dayNum]&&byDay[dayNum].map(c=>{
-                  const days=daysUntil(c.echeance); const col=statusColor(days);
-                  return <div key={c.id} style={{ background:col+"22", borderLeft:`2px solid ${col}`, borderRadius:4, padding:"2px 5px", fontSize:10, color:col, marginBottom:2, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>
-                    {c.montant?`${c.montant} DHS`:"?"}{c.emetteur?` · ${c.emetteur.split(" ")[0]}`:""}
-                  </div>;
-                })}
+                {byDay[dayNum]&&byDay[dayNum].map(c=>{ const days=daysUntil(c.echeance); const col=statusColor(days); return <div key={c.id} style={{ background:col+"22", borderLeft:`2px solid ${col}`, borderRadius:4, padding:"2px 5px", fontSize:10, color:col, marginBottom:2, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{c.montant?`${c.montant} DHS`:"?"}{c.emetteur?` · ${c.emetteur.split(" ")[0]}`:""}</div>; })}
               </>}
             </div>
           );
@@ -518,9 +575,8 @@ function ListView({ cheques, onEdit, onDelete, onArchive }) {
   const [sort, setSort] = useState("echeance");
   const filtered = cheques
     .filter(c=>filter==="tous"?true:filter==="actif"?!c.archived:c.archived)
-    .sort((a,b)=>{ if(sort==="echeance")return(a.echeance||"9")>(b.echeance||"9")?1:-1; if(sort==="montant")return parseFloat(b.montant||0)-parseFloat(a.montant||0); if(sort==="emetteur")return(a.emetteur||"").localeCompare(b.emetteur||""); return 0; });
+    .sort((a,b)=>{ if(sort==="echeance")return(a.echeance||"9")>(b.echeance||"9")?1:-1; if(sort==="montant")return parseFloat(b.montant||0)-parseFloat(a.montant||0); return(a.emetteur||"").localeCompare(b.emetteur||""); });
   const urgent = cheques.filter(c=>!c.archived&&c.echeance&&daysUntil(c.echeance)!==null&&daysUntil(c.echeance)<=7&&daysUntil(c.echeance)>=0);
-
   return (
     <div className="fade-in" style={{ maxWidth:700, margin:"0 auto" }}>
       <div style={{ marginBottom:24 }}>
@@ -569,27 +625,21 @@ function ContactsView({ cheques }) {
       </div>
       {list.length===0
         ? <div style={{ textAlign:"center", padding:60, color:G.textMuted }}><div style={{ fontSize:40, marginBottom:12 }}>👥</div><p className="syne" style={{ fontWeight:600 }}>Aucun contact</p><p style={{ fontSize:13, marginTop:6 }}>Les émetteurs apparaîtront ici automatiquement</p></div>
-        : <div style={{ display:"flex", flexDirection:"column", gap:12 }}>{list.map(([name,info])=>{
-            const total=info.cheques.reduce((s,c)=>s+parseFloat(c.montant||0),0);
-            return (
-              <div key={name} style={{ background:G.card, border:`1px solid ${G.border}`, borderRadius:14, padding:"16px 20px" }}>
-                <div style={{ display:"flex", alignItems:"center", gap:14, marginBottom:12 }}>
-                  <div style={{ width:44, height:44, borderRadius:"50%", background:G.accentDim, display:"flex", alignItems:"center", justifyContent:"center", fontSize:18, fontWeight:700, color:G.accent, fontFamily:"'Syne',sans-serif" }}>{name[0].toUpperCase()}</div>
-                  <div>
-                    <div className="syne" style={{ fontWeight:700, fontSize:15 }}>{name}</div>
-                    <div style={{ fontSize:12, color:G.textMuted }}>{info.cheques.length} chèque(s) · Total {formatAmount(total)}</div>
-                  </div>
-                </div>
-                <div style={{ display:"flex", gap:16, flexWrap:"wrap", fontSize:12, color:G.textMuted }}>
-                  {info.telephone&&<span>📞 {info.telephone}</span>}
-                  {info.email&&<span>✉ {info.email}</span>}
-                </div>
-                <div style={{ display:"flex", gap:6, marginTop:12, flexWrap:"wrap" }}>
-                  {info.cheques.map(c=>{ const days=daysUntil(c.echeance); const col=statusColor(days); return <Tag key={c.id} color={col} bg={col+"22"}>{c.montant?formatAmount(c.montant):"?"} · {c.echeance?new Date(c.echeance).toLocaleDateString("fr-FR"):"—"}</Tag>; })}
-                </div>
+        : <div style={{ display:"flex", flexDirection:"column", gap:12 }}>{list.map(([name,info])=>{ const total=info.cheques.reduce((s,c)=>s+parseFloat(c.montant||0),0); return (
+            <div key={name} style={{ background:G.card, border:`1px solid ${G.border}`, borderRadius:14, padding:"16px 20px" }}>
+              <div style={{ display:"flex", alignItems:"center", gap:14, marginBottom:12 }}>
+                <div style={{ width:44, height:44, borderRadius:"50%", background:G.accentDim, display:"flex", alignItems:"center", justifyContent:"center", fontSize:18, fontWeight:700, color:G.accent, fontFamily:"'Syne',sans-serif" }}>{name[0].toUpperCase()}</div>
+                <div><div className="syne" style={{ fontWeight:700, fontSize:15 }}>{name}</div><div style={{ fontSize:12, color:G.textMuted }}>{info.cheques.length} chèque(s) · Total {formatAmount(total)}</div></div>
               </div>
-            );
-          })}</div>
+              <div style={{ display:"flex", gap:16, flexWrap:"wrap", fontSize:12, color:G.textMuted }}>
+                {info.telephone&&<span>📞 {info.telephone}</span>}
+                {info.email&&<span>✉ {info.email}</span>}
+              </div>
+              <div style={{ display:"flex", gap:6, marginTop:12, flexWrap:"wrap" }}>
+                {info.cheques.map(c=>{ const days=daysUntil(c.echeance); const col=statusColor(days); return <Tag key={c.id} color={col} bg={col+"22"}>{c.montant?formatAmount(c.montant):"?"} · {c.echeance?new Date(c.echeance).toLocaleDateString("fr-FR"):"—"}</Tag>; })}
+              </div>
+            </div>
+          ); })}</div>
       }
     </div>
   );
@@ -598,7 +648,7 @@ function ContactsView({ cheques }) {
 // ─── NOTIF PANEL ──────────────────────────────────────────────────────────────
 function NotifPanel({ cheques, notifPerm, onRequestPerm }) {
   const urgent = cheques.filter(c=>!c.archived&&c.echeance).map(c=>({...c,days:daysUntil(c.echeance)})).filter(c=>c.days!==null&&c.days<=7).sort((a,b)=>a.days-b.days);
-  urgent.forEach(c => fireNotification(c));
+  urgent.forEach(c=>fireNotification(c));
   return (
     <div style={{ position:"fixed", bottom:80, right:20, width:300, background:G.surface, border:`1px solid ${G.border}`, borderRadius:16, padding:20, zIndex:50, boxShadow:"0 20px 60px rgba(0,0,0,.5)" }} className="fade-in">
       <h3 className="syne" style={{ fontSize:14, fontWeight:700, marginBottom:14 }}>🔔 Rappels</h3>
@@ -623,17 +673,13 @@ export default function App() {
   const [editing, setEditing] = useState(null);
   const [notifPerm, setNotifPerm] = useState(typeof Notification!=="undefined"?Notification.permission:"default");
   const [showNotif, setShowNotif] = useState(false);
-
   const urgentCount = cheques.filter(c=>!c.archived&&c.echeance&&daysUntil(c.echeance)!==null&&daysUntil(c.echeance)<=3&&daysUntil(c.echeance)>=0).length;
-
   const addCheque = c => { setCheques(prev=>[c,...prev]); setView("list"); };
   const deleteCheque = id => setCheques(prev=>prev.filter(c=>c.id!==id));
   const archiveCheque = id => setCheques(prev=>prev.map(c=>c.id===id?{...c,archived:!c.archived}:c));
   const saveCheque = updated => { setCheques(prev=>prev.map(c=>c.id===updated.id?updated:c)); setEditing(null); };
   const requestPerm = async () => { const p=await Notification.requestPermission(); setNotifPerm(p); };
-
   const navItems = [{id:"list",icon:"🗂",label:"Chèques"},{id:"scan",icon:"📷",label:"Scanner"},{id:"calendar",icon:"📅",label:"Calendrier"},{id:"contacts",icon:"👥",label:"Contacts"}];
-
   return (
     <>
       <style>{css}</style>
@@ -648,14 +694,12 @@ export default function App() {
             {urgentCount>0&&<span style={{ position:"absolute", top:4, right:4, width:16, height:16, borderRadius:"50%", background:G.danger, color:"#fff", fontSize:9, fontWeight:700, display:"flex", alignItems:"center", justifyContent:"center" }}>{urgentCount}</span>}
           </button>
         </div>
-
         <div style={{ padding:"24px 20px", maxWidth:760, margin:"0 auto" }}>
           {view==="list"&&<ListView cheques={cheques} onEdit={setEditing} onDelete={deleteCheque} onArchive={archiveCheque}/>}
           {view==="scan"&&<ScanView onAdd={addCheque}/>}
           {view==="calendar"&&<CalendarView cheques={cheques}/>}
           {view==="contacts"&&<ContactsView cheques={cheques}/>}
         </div>
-
         <div style={{ position:"fixed", bottom:0, left:0, right:0, zIndex:40, background:G.surface+"f0", backdropFilter:"blur(12px)", borderTop:`1px solid ${G.border}`, display:"flex", justifyContent:"space-around", padding:"8px 0 max(8px,env(safe-area-inset-bottom))" }}>
           {navItems.map(({id,icon,label})=>(
             <button key={id} onClick={()=>setView(id)} style={{ flex:1, display:"flex", flexDirection:"column", alignItems:"center", gap:3, background:"none", border:"none", cursor:"pointer", color:view===id?G.accent:G.textDim, padding:"4px 0", transition:"color .15s" }}>
@@ -664,7 +708,6 @@ export default function App() {
             </button>
           ))}
         </div>
-
         {editing&&<EditModal cheque={editing} onSave={saveCheque} onClose={()=>setEditing(null)}/>}
         {showNotif&&<NotifPanel cheques={cheques} notifPerm={notifPerm} onRequestPerm={requestPerm}/>}
       </div>
